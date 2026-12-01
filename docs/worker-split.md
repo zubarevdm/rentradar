@@ -41,7 +41,7 @@ Push the exact candidate to a GitHub branch first. On the VPS, download
 ```bash
 bash release.sh stage "$SHA" refs/heads/codex/worker-split
 # Publish the tested commit to main and create the corresponding tag on GitHub.
-bash release.sh deploy "$SHA" v0.4.2
+bash release.sh deploy "$SHA" v0.4.3
 bash release.sh verify "$SHA"
 ```
 
@@ -94,8 +94,13 @@ that needs enrichment. The task holds the revision of the fields it can
 update. An expired lease is eligible after a restart. Result and delivery
 event are committed together, with the lease and revision checked at commit.
 The parser runs outside the search process with its own deadline and Linux
-address-space limit. HTTP `403` and `429` pause Avito on that route, keep the
-deadline across restarts and honour `Retry-After`.
+address-space limit. On the phone route, HTTP `403` and `429` first switch the
+mobile IP and retry once, at most six switches per hour across search and
+details (journal next to the cookies) and never within two minutes of the last
+switch. Otherwise they pause Avito on that route, keep the deadline across
+restarts and honour `Retry-After`. When a search page has at most three known
+cards, the collector fetches up to two more pages to cover the gap. Cian uses
+at most two pages on the phone fallback.
 
 For rollout evidence, run the read-only `scripts/observe_release.py` with
 `--since-epoch` set to the deployed bot's start time. It emits reports after
