@@ -31,6 +31,11 @@ IMPERSONATE = "firefox135"
 _MIN_RECOVER_GAP = 120.0
 # Куки прогрева обычно живут ~15 мин. Если блок пришёл раньше — подозреваем IP: меняем его.
 _WARM_HOLD_SEC = 600.0
+# 429/403 — лимит на IP. Вместо паузы 30 мин меняем IP (режим полёта ~20 с), но:
+# не чаще стольких раз в час на все процессы (поиск + детали) — пул Билайна не жжём;
+_LIMIT_ROTATIONS_PER_HOUR = 6
+# и если лимит пришёл почти сразу после смены IP — дело не в IP, тогда обычная пауза.
+_LIMIT_FRESH_IP_SEC = 120.0
 
 
 def _freeze_geoip_db() -> None:
@@ -194,8 +199,46 @@ class AvitoAccess:
                            err.decode(errors="replace")[:200])
             return False
         await asyncio.sleep(self._rotate_wait)  # модем переподключается к сети
+        self._record_rotation()
         logger.info("avito: IP сменён")
         return True
+
+    # ── смены IP, общие для процессов поиска и деталей ──────────────────
+    @property
+    def _rotations_path(self) -> Path:
+        return self._path.with_suffix(".rotations.json")
+
+    def _rotations(self) -> list[float]:
+        try:
+            stamps = json.loads(self._rotations_path.read_text(encoding="utf-8"))
+            return [float(t) for t in stamps if time.time() - float(t) < 3600]
+        except (OSError, TypeError, ValueError):
+            return []
+
+    def _record_rotation(self) -> None:
+        stamps = [*self._rotations(), time.time()]
+        try:
+            self._rotations_path.parent.mkdir(parents=True, exist_ok=True)
+            staged = self._rotations_path.with_suffix(".tmp")
+            staged.write_text(json.dumps(stamps), encoding="utf-8")
+            staged.replace(self._rotations_path)
+        except OSError:
+            logger.warning("avito: не записал журнал смен IP")
+
+    async def rotate_on_limit(self, status: int) -> bool:
+        """HTTP 429/403 — лимит на IP: сменить IP вместо долгой паузы. True — повторить запрос."""
+        if not self._rotate_cmd:
+            return False
+        stamps = self._rotations()
+        if stamps and time.time() - max(stamps) < _LIMIT_FRESH_IP_SEC:
+            logger.info("avito: HTTP %d сразу после смены IP — не в IP дело, ставим паузу", status)
+            return False
+        if len(stamps) >= _LIMIT_ROTATIONS_PER_HOUR:
+            logger.info("avito: HTTP %d, но смен IP за час уже %d — ставим паузу",
+                        status, len(stamps))
+            return False
+        logger.info("avito: HTTP %d — меняем IP вместо паузы", status)
+        return await self.rotate_ip()
 
     async def recover(self, *, ip_banned: bool, retry: bool = False) -> bool:
         """Попробовать вернуть доступ. True — можно повторить запрос.

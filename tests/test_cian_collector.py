@@ -209,3 +209,26 @@ async def test_valid_first_page_survives_bad_card_and_later_block(
         1, {"cian": "partial"},
     )
     assert storage.upsert_changes.await_count == 1
+
+
+async def test_fallback_route_fetches_fewer_pages(monkeypatch) -> None:
+    pages: list[tuple[str | None, int]] = []
+    c = CianCollector(max_pages=5, fallback_max_pages=2, min_delay=0.0)
+
+    async def fake_post(client, url, **kwargs):
+        pages.append((client._proxy, kwargs["json"]["jsonQuery"]["page"]["value"]))
+        return {"data": {"offersSerialized": [{"x": 1}]}}
+
+    monkeypatch.setattr(c, "_post_json", fake_post)
+    monkeypatch.setattr("rentradar.collectors.cian._wrap_offer", lambda o: None)
+    monkeypatch.setattr(c, "_prime_session", lambda client: _noop())
+    async for _ in c._fetch_via(SearchProfile(name="t", city="Москва"), 50, "http://phone:1"):
+        pass
+    async for _ in c._fetch_via(SearchProfile(name="t", city="Москва"), 50, None):
+        pass
+    assert [p for proxy, p in pages if proxy] == [1, 2]
+    assert [p for proxy, p in pages if not proxy] == [1, 2, 3, 4, 5]
+
+
+async def _noop() -> None:
+    return None

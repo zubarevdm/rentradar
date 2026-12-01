@@ -182,3 +182,95 @@ def test_session_roundtrip_keeps_user_agent(tmp_path):
     a._save()
     b = avito_access.AvitoAccess(proxy=None, cookies_path=path)
     assert b.headers == {"User-Agent": "Firefox/158.0"} and b.cookies == {"u": "1"}
+
+
+# ── 429/403: смена IP вместо долгой паузы ────────────────────────────────
+class RotatingAccess(FakeAccess):
+    def __init__(self, tmp_path, *, allow: bool = True):
+        super().__init__(tmp_path)
+        self.allow = allow
+        self.limit_calls: list[int] = []
+
+    async def rotate_on_limit(self, status: int) -> bool:
+        self.limit_calls.append(status)
+        return self.allow
+
+
+def _run_rotating(monkeypatch, tmp_path, responses, *, allow=True):
+    access = RotatingAccess(tmp_path, allow=allow)
+    avito_access.configure(access)
+    avito._blocked_until.clear()
+    monkeypatch.setattr(avito, "_blocking_get", lambda *a, **k: responses.pop(0))
+    try:
+        html = asyncio.run(avito._avito_fetch_html("https://www.avito.ru/x", proxy=access.proxy))
+    finally:
+        avito_access.configure(None)
+    return html, access
+
+
+def test_rate_limit_rotates_ip_and_retries_instead_of_pausing(monkeypatch, tmp_path):
+    html, access = _run_rotating(monkeypatch, tmp_path, [
+        _resp(429, "limited"), _resp(200, "<html>ok</html>"),
+    ])
+    assert html == "<html>ok</html>"
+    assert access.limit_calls == [429]
+    assert not avito._in_cooldown(access.proxy)
+
+
+def test_rate_limit_pauses_when_rotation_refused(monkeypatch, tmp_path):
+    html, access = _run_rotating(monkeypatch, tmp_path, [_resp(429, "limited")], allow=False)
+    assert html is None and access.limit_calls == [429]
+    assert avito._in_cooldown(access.proxy)
+
+
+def _real_access(tmp_path):
+    return avito_access.AvitoAccess(
+        proxy="http://phone:1056", cookies_path=tmp_path / "c.json", rotate_cmd="rotate",
+    )
+
+
+def test_rotate_on_limit_rotates_and_records(monkeypatch, tmp_path):
+    access = _real_access(tmp_path)
+    monkeypatch.setattr(access, "rotate_ip", AsyncMock(return_value=True))
+    assert asyncio.run(access.rotate_on_limit(429)) is True
+    access.rotate_ip.assert_awaited_once()
+
+
+def test_rotate_on_limit_refuses_right_after_fresh_ip(monkeypatch, tmp_path):
+    access = _real_access(tmp_path)
+    access._record_rotation()  # IP только что сменили — 429 не из-за IP
+    monkeypatch.setattr(access, "rotate_ip", AsyncMock(return_value=True))
+    assert asyncio.run(access.rotate_on_limit(429)) is False
+    access.rotate_ip.assert_not_awaited()
+
+
+def test_rotate_on_limit_respects_hourly_cap_shared_between_processes(monkeypatch, tmp_path):
+    other = _real_access(tmp_path)  # второй процесс (детали) с тем же файлом кук
+    old = time.time() - 600
+    other._rotations_path.write_text(
+        "[" + ",".join(str(old - i) for i in range(avito_access._LIMIT_ROTATIONS_PER_HOUR)) + "]"
+    )
+    access = _real_access(tmp_path)
+    monkeypatch.setattr(access, "rotate_ip", AsyncMock(return_value=True))
+    assert asyncio.run(access.rotate_on_limit(429)) is False
+
+
+def test_rotation_journal_forgets_entries_older_than_hour(tmp_path):
+    access = _real_access(tmp_path)
+    access._rotations_path.write_text(f"[{time.time() - 4000}, {time.time() - 10}]")
+    assert len(access._rotations()) == 1
+
+
+def test_rotate_on_limit_without_rotate_cmd_is_noop(tmp_path):
+    access = avito_access.AvitoAccess(proxy="http://phone:1056", cookies_path=tmp_path / "c.json")
+    assert asyncio.run(access.rotate_on_limit(429)) is False
+
+
+def test_challenge_after_limit_rotation_warms_without_second_rotation(monkeypatch, tmp_path):
+    html, access = _run_rotating(monkeypatch, tmp_path, [
+        _resp(429, "limited"), _resp(439, "Доступ ограничен: проверка безопасности"),
+        _resp(200, "<html>ok</html>"),
+    ])
+    assert html == "<html>ok</html>"
+    assert access.limit_calls == [429]
+    assert access.retries == [False]  # прогрев, а не «повтор со сменой IP»

@@ -129,10 +129,13 @@ class CianCollector(HttpCollector):
         max_pages: int = 5,
         fallback_proxy: str | None = None,
         fallback_hold_sec: float = 1800.0,
+        fallback_max_pages: int = 2,
         **kwargs: object,
     ) -> None:
         super().__init__(**kwargs)  # type: ignore[arg-type]
         self._max_pages = max_pages
+        # Через телефон меньше страниц: он общий с Авито, а свежее — на первых страницах.
+        self._fallback_max_pages = fallback_max_pages
         self._fallback_proxy = fallback_proxy or None
         self._fallback_hold_sec = fallback_hold_sec
         self._fallback_until = 0.0
@@ -167,7 +170,8 @@ class CianCollector(HttpCollector):
         # на сам API-вызов редирект запрещаем явно — там это сигнал блокировки.
         async with self._client(follow_redirects=True, proxy=proxy) as client:
             await self._prime_session(client)
-            for page in range(1, self._max_pages + 1):
+            pages = min(self._max_pages, self._fallback_max_pages) if proxy else self._max_pages
+            for page in range(1, pages + 1):
                 query = self.build_query(profile, region=region, page=page)
                 data = await self._post_json(
                     client, API_URL, json=query, headers=dict(_API_HEADERS), follow_redirects=False

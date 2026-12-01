@@ -76,6 +76,10 @@ _blocked_until: dict[str, float] = {}
 _request_locks: dict[str, asyncio.Lock] = {}
 _block_cooldown_seconds = 12 * 60.0
 _DETAIL_BYTES = 8 * 1024 * 1024
+# Догрузка после разрыва: сколько id помнить и сколько «знакомых» на странице считать разрывом
+# (в выдаче бывают поднятые старые объявления, поэтому не строго ноль).
+_SEEN_MAX = 2000
+_GAP_KNOWN_MAX = 3
 
 
 def set_request_cooldown(seconds: float) -> None:
@@ -271,6 +275,7 @@ async def _fetch_with_access(
 
     При блоке — прогрев/смена IP и повтор."""
     access.refresh()
+    rotated_for_limit = False
     for attempt in range(3):
         try:
             resp = await _get(
@@ -280,14 +285,23 @@ async def _fetch_with_access(
         except Exception as exc:  # noqa: BLE001 — сеть/прокси (телефон переподключается)
             logger.warning("avito via proxy: %s: %s", type(exc).__name__, exc)
             break
-        if _pause_on_http(resp, access.proxy):
+        if resp.status_code in (403, 429):
+            # Лимит на IP: новый IP вместо паузы на 30 мин (с ограничителями внутри).
+            if attempt < 2 and await access.rotate_on_limit(resp.status_code):
+                rotated_for_limit = True
+                continue
+            _pause_on_http(resp, access.proxy)
             return None
         kind = _block_kind(resp)
         if kind is None:
+            if rotated_for_limit:
+                logger.info("avito: после смены IP по лимиту — выдача получена")
             return resp.text
         logger.warning("avito: HTTP %s (%s), попытка %d", resp.status_code, kind, attempt + 1)
         # 1-й блок — прогрев (или смена IP, если IP); не помогло — сразу новый IP.
-        if attempt == 2 or not await access.recover(ip_banned=kind == "ip", retry=attempt == 1):
+        # IP только что сменили по лимиту — на «проверку браузера» хватит прогрева.
+        retry = attempt == 1 and not rotated_for_limit
+        if attempt == 2 or not await access.recover(ip_banned=kind == "ip", retry=retry):
             break
     _pause_route(access.proxy, "access_unavailable")
     return None
@@ -742,6 +756,7 @@ class AvitoCollector(HttpCollector):
         max_pages: int = 2,
         min_delay: float = 6.0,
         min_interval_sec: float = 0.0,
+        gap_pages: int = 2,
         **kwargs: object,
     ) -> None:
         # Темп помедленнее остальных — у Авито антибот злее.
@@ -750,6 +765,20 @@ class AvitoCollector(HttpCollector):
         # Авито дёргаем не чаще этого (рейт-лимит по IP), даже если общий сбор чаще.
         self._min_interval_sec = min_interval_sec
         self._next_fetch_at = float("-inf")  # no request in this process yet
+        # Недавно виденные id: если на странице почти нет знакомых, мы пропустили
+        # часть потока (пауза/блок) — догружаем следующие страницы.
+        self._seen: dict[str, None] = {}
+        self._gap_pages = gap_pages
+
+    def _note_seen(self, ids: list[str]) -> int:
+        """Запомнить id страницы; вернуть, сколько из них уже видели."""
+        known = sum(1 for i in ids if i in self._seen)
+        for i in ids:
+            self._seen.pop(i, None)
+            self._seen[i] = None
+        while len(self._seen) > _SEEN_MAX:
+            self._seen.pop(next(iter(self._seen)))
+        return known
 
     async def fetch(self, profile: SearchProfile, *, limit: int = 50) -> list[RawListing]:
         return [raw async for page in self.fetch_pages(profile, limit=limit) for raw in page]
@@ -766,7 +795,10 @@ class AvitoCollector(HttpCollector):
 
         region = REGION_PATH.get(profile.city.strip().lower(), "moskva")
         remaining = limit
-        for page in range(1, self._max_pages + 1):
+        last_page = self._max_pages
+        page = 0
+        while page < last_page:
+            page += 1
             await self._throttle()
             logger.info("avito_search run_id=%s stage=fetch page=%d",
                         collection_run_id.get(), page)
@@ -788,6 +820,15 @@ class AvitoCollector(HttpCollector):
             if not cards:
                 break
             batch = [raw for card in cards if (raw := _wrap_card(card)) is not None]
+            had_history = bool(self._seen)
+            known = self._note_seen([raw.external_id for raw in batch])
+            gap = had_history and len(batch) >= 20 and known <= _GAP_KNOWN_MAX
+            if gap and page == last_page and page < self._max_pages + self._gap_pages:
+                # Почти всё на странице новое — между проходами вышло больше страницы.
+                logger.info("avito: разрыв — на стр. %d знакомых %d из %d, догружаем стр. %d",
+                            page, known, len(batch), page + 1)
+                last_page += 1
+                remaining = max(remaining, len(batch) * 2)
             if batch:
                 yield batch[:remaining]
                 remaining -= len(batch)
